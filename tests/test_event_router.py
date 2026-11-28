@@ -635,3 +635,101 @@ class TestEventRouter:
             response = lambda_handler(event, MockLambdaContext())
 
         assert response["statusCode"] == 401
+
+
+def _signed_link_shared_event(links):
+    """Build a signed API Gateway event carrying a link_shared callback."""
+    body = json.dumps(
+        {
+            "type": "event_callback",
+            "event": {
+                "type": "link_shared",
+                "channel": "C123456",
+                "message_ts": "1234567890.123456",
+                "unfurl_id": "Uf123456",
+                "links": links,
+            },
+        }
+    )
+    timestamp = str(int(time.time()))
+    signature = (
+        "v0="
+        + hmac.new(
+            b"test_secret", f"v0:{timestamp}:{body}".encode(), hashlib.sha256
+        ).hexdigest()
+    )
+    return {
+        "body": body,
+        "headers": {
+            "X-Slack-Signature": signature,
+            "X-Slack-Request-Timestamp": timestamp,
+        },
+    }
+
+
+class TestEventRouterShareLinks:
+    """Share links and unsupported links in link_shared events."""
+
+    ENVIRON = {
+        "SLACK_SECRET_NAME": "unfurl-service/slack",
+        "SNS_TOPIC_ARN": "arn:aws:sns:us-east-2:123456789012:test-topic",
+        "AWS_DEFAULT_REGION": "us-east-2",
+    }
+
+    def _invoke(self, links):
+        import boto3
+
+        sm = boto3.client("secretsmanager", region_name="us-east-2")
+        sm.create_secret(
+            Name="unfurl-service/slack",
+            SecretString=json.dumps(
+                {"signing_secret": "test_secret", "bot_token": "xoxb-test"}
+            ),
+        )
+        mock_sns_client = MagicMock()
+
+        with (
+            patch.dict("os.environ", self.ENVIRON),
+            patch(
+                "src.event_router.handler.get_sns_client",
+                return_value=mock_sns_client,
+            ),
+            patch("src.event_router.handler.logfire") as mock_logfire,
+        ):
+            response = lambda_handler(
+                _signed_link_shared_event(links), MockLambdaContext()
+            )
+
+        return response, mock_sns_client, mock_logfire
+
+    @mock_secretsmanager
+    def test_share_link_is_published(self):
+        """Share links go to the processor, which resolves them."""
+        share_link = {
+            "url": "https://www.instagram.com/share/BAgSp8mdRy",
+            "domain": "instagram.com",
+        }
+
+        response, mock_sns_client, _ = self._invoke([share_link])
+
+        assert response["statusCode"] == 200
+        mock_sns_client.publish.assert_called_once()
+        published_message = json.loads(
+            mock_sns_client.publish.call_args.kwargs["Message"]
+        )
+        assert published_message["links"] == [share_link]
+
+    @mock_secretsmanager
+    def test_unsupported_link_is_logged_not_published(self):
+        """A URL shape we cannot unfurl leaves a log line instead of vanishing."""
+        profile_url = "https://www.instagram.com/someuser/"
+
+        response, mock_sns_client, mock_logfire = self._invoke(
+            [{"url": profile_url, "domain": "instagram.com"}]
+        )
+
+        assert response["statusCode"] == 200
+        mock_sns_client.publish.assert_not_called()
+        mock_logfire.info.assert_any_call(
+            "Ignoring unsupported links", link_count=1, urls=[profile_url]
+        )

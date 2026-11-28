@@ -52,6 +52,7 @@ instagram_fetch_time_ms = _histogram("instagram_fetch_time_ms", unit="ms")
 instagram_fetch_success = _counter("instagram_fetch_success")
 instagram_fetch_errors = _counter("instagram_fetch_errors")
 scraping_method = _counter("scraping_method")
+share_links_unresolved = _counter("share_links_unresolved")
 
 # Slack delivery metrics
 slack_unfurl_success = _counter("slack_unfurl_success")

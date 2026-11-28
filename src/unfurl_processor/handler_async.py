@@ -17,6 +17,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
+from urllib.parse import urljoin
 
 import boto3
 import httpx
@@ -37,6 +38,7 @@ from .url_utils import (
     canonicalize_instagram_url,
     extract_instagram_id,
     get_cache_key,
+    is_instagram_share_url,
     validate_instagram_url,
 )
 
@@ -48,6 +50,18 @@ UnfurlsDict = Dict[str, UnfurlData]
 # A dedup claim older than this is stale. Matches the processor Lambda timeout
 # (5 minutes), so a live invocation can never hold a claim this old.
 DEDUP_WINDOW_SECONDS = 300
+
+# Instagram redirects share links for mobile and crawler user agents but
+# serves desktop browsers a 200 page with no Location header, so resolution
+# uses a mobile agent first and a link-preview crawler agent as fallback.
+SHARE_RESOLVE_USER_AGENTS = (
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
+    "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 "
+    "Safari/604.1",
+    "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
+)
+SHARE_RESOLVE_MAX_HOPS = 3
+SHARE_RESOLVE_TIMEOUT_SECONDS = 10.0
 
 logger = Logger()
 logfire_logger_configured = True  # configured in entrypoint
@@ -315,10 +329,87 @@ class AsyncUnfurlHandler:
         """Return the canonical Instagram URL."""
         return canonicalize_instagram_url(url)
 
+    async def _resolve_share_url(self, url: str) -> Optional[str]:
+        """
+        Resolve an Instagram share link to the post URL it redirects to.
+
+        Share links (instagram.com/share/<token>) carry an opaque token, not
+        the post ID. Instagram answers them with a redirect to the real
+        /p/, /reel/ or /tv/ URL, but only for some user agents, so each one
+        is tried in turn. Redirects are followed by hand so that only
+        Instagram post URLs are ever accepted as the result.
+
+        Returns:
+            The post URL, or None if the link could not be resolved
+        """
+        client = await self._get_http_client()
+
+        for user_agent in SHARE_RESOLVE_USER_AGENTS:
+            current_url = url
+            try:
+                for _ in range(SHARE_RESOLVE_MAX_HOPS):
+                    response = await client.get(
+                        current_url,
+                        headers={"User-Agent": user_agent, "Accept": "text/html"},
+                        follow_redirects=False,
+                        timeout=SHARE_RESOLVE_TIMEOUT_SECONDS,
+                    )
+                    location = response.headers.get("location")
+                    if not response.is_redirect or not location:
+                        break
+
+                    target_url = urljoin(current_url, location)
+                    if validate_instagram_url(target_url):
+                        return target_url
+
+                    # Only keep following hops that stay on a share link
+                    # (e.g. a host or trailing-slash normalisation).
+                    if not is_instagram_share_url(target_url):
+                        break
+                    current_url = target_url
+            except httpx.HTTPError as e:
+                self.logger.warning(f"Share link request failed for {url}: {str(e)}")
+
+        self.logger.warning(f"Could not resolve Instagram share link: {url}")
+        m.share_links_unresolved.add(1)
+        return None
+
+    async def _resolve_share_links(self, links: List[Dict[str, str]]) -> Dict[str, str]:
+        """Map each share link in the event to the post URL it points at."""
+        share_urls = []
+        for link in links:
+            if not isinstance(link, dict):
+                continue
+
+            url = link.get("url", "")
+            if is_instagram_share_url(url) and url not in share_urls:
+                share_urls.append(url)
+
+        if not share_urls:
+            return {}
+
+        resolved = await asyncio.gather(
+            *(self._resolve_share_url(url) for url in share_urls)
+        )
+        return {
+            share_url: post_url
+            for share_url, post_url in zip(share_urls, resolved)
+            if post_url
+        }
+
     def _extract_instagram_links(
-        self, links: List[Dict[str, str]]
+        self,
+        links: List[Dict[str, str]],
+        resolved_share_urls: Optional[Dict[str, str]] = None,
     ) -> List[Dict[str, str]]:
-        """Extract and validate Instagram links from Slack event."""
+        """
+        Extract and validate Instagram links from Slack event.
+
+        ``resolved_share_urls`` maps share links to their post URLs. The share
+        link stays as ``original_url`` because Slack matches unfurls against
+        the URL exactly as it appears in the message.
+        """
+        resolved_share_urls = resolved_share_urls or {}
         instagram_links = []
         seen_urls = set()
         for link in links:
@@ -326,10 +417,11 @@ class AsyncUnfurlHandler:
                 continue
 
             url = link.get("url", "")
-            if not validate_instagram_url(url):
+            post_url = resolved_share_urls.get(url, url)
+            if not validate_instagram_url(post_url):
                 continue
 
-            canonical_url = self._canonicalize_instagram_url(url)
+            canonical_url = self._canonicalize_instagram_url(post_url)
             if canonical_url in seen_urls:
                 continue
 
@@ -475,8 +567,9 @@ class AsyncUnfurlHandler:
             unfurl_id = sns_message["unfurl_id"]
             links = sns_message["links"]
 
-            # Extract Instagram links
-            instagram_links = self._extract_instagram_links(links)
+            # Extract Instagram links, resolving share links to post URLs first
+            resolved_share_urls = await self._resolve_share_links(links)
+            instagram_links = self._extract_instagram_links(links, resolved_share_urls)
 
             if not instagram_links:
                 self.logger.info("No Instagram links found in event")

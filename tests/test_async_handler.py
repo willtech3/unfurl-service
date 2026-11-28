@@ -4,6 +4,7 @@ import asyncio
 import json
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
 
 from src.unfurl_processor.handler_async import AsyncUnfurlHandler
@@ -533,3 +534,162 @@ class TestAsyncUnfurlHandler:
             for i, (result_url, result_data) in enumerate(results):
                 assert result_url == urls[i]
                 assert result_data["url"] == urls[i]
+
+
+SHARE_URL = "https://www.instagram.com/share/BAgSp8mdRy"
+REEL_URL = "https://www.instagram.com/reel/DgQEe52thNY/?lqvp=abc"
+REEL_CANONICAL_URL = "https://www.instagram.com/reel/DgQEe52thNY"
+
+
+def _handler_with_transport(respond):
+    """Handler whose HTTP client answers from ``respond`` and records requests."""
+    requests = []
+
+    def _record(request):
+        requests.append(request)
+        return respond(request)
+
+    handler = AsyncUnfurlHandler()
+    handler.http_client = httpx.AsyncClient(transport=httpx.MockTransport(_record))
+    return handler, requests
+
+
+class TestShareLinkResolution:
+    """Resolving instagram.com/share/<token> links to post URLs."""
+
+    @pytest.mark.asyncio
+    async def test_resolves_redirect_to_post_url(self):
+        """A redirect to a post URL is the resolution."""
+        handler, requests = _handler_with_transport(
+            lambda request: httpx.Response(302, headers={"location": REEL_URL})
+        )
+
+        assert await handler._resolve_share_url(SHARE_URL) == REEL_URL
+        assert len(requests) == 1
+        assert str(requests[0].url) == SHARE_URL
+
+    @pytest.mark.asyncio
+    async def test_falls_back_to_next_user_agent(self):
+        """Instagram redirects only some user agents, so each is tried."""
+
+        def respond(request):
+            if "iPhone" in request.headers["user-agent"]:
+                return httpx.Response(200, text="<html></html>")
+            return httpx.Response(302, headers={"location": REEL_URL})
+
+        handler, requests = _handler_with_transport(respond)
+
+        assert await handler._resolve_share_url(SHARE_URL) == REEL_URL
+        assert len(requests) == 2
+
+    @pytest.mark.asyncio
+    async def test_follows_share_link_normalisation_hop(self):
+        """A hop that stays on a share link is followed to the post URL."""
+
+        def respond(request):
+            if request.url.path.endswith("/"):
+                return httpx.Response(302, headers={"location": REEL_URL})
+            return httpx.Response(301, headers={"location": request.url.path + "/"})
+
+        handler, requests = _handler_with_transport(respond)
+
+        assert await handler._resolve_share_url(SHARE_URL) == REEL_URL
+        assert [str(r.url) for r in requests] == [SHARE_URL, SHARE_URL + "/"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "location",
+        [
+            "https://evil.com/reel/DgQEe52thNY/",
+            "https://www.instagram.com/accounts/login/?next=%2Fshare%2FBAgSp8mdRy",
+            "https://www.instagram.com/someuser/",
+        ],
+    )
+    async def test_rejects_redirects_that_are_not_post_urls(self, location):
+        """Only Instagram post URLs are accepted as a resolution."""
+        handler, _ = _handler_with_transport(
+            lambda request: httpx.Response(302, headers={"location": location})
+        )
+
+        assert await handler._resolve_share_url(SHARE_URL) is None
+
+    @pytest.mark.asyncio
+    async def test_returns_none_when_requests_fail(self):
+        """Network errors leave the link unresolved instead of raising."""
+
+        def respond(request):
+            raise httpx.ConnectError("boom", request=request)
+
+        handler, requests = _handler_with_transport(respond)
+
+        assert await handler._resolve_share_url(SHARE_URL) is None
+        assert len(requests) == 2
+
+    @pytest.mark.asyncio
+    async def test_resolve_share_links_skips_direct_urls(self):
+        """Only share links are requested; direct links need no resolution."""
+        handler, requests = _handler_with_transport(
+            lambda request: httpx.Response(302, headers={"location": REEL_URL})
+        )
+        links = [
+            {"url": "https://www.instagram.com/p/ABC123/"},
+            {"url": SHARE_URL},
+            {"url": SHARE_URL},
+        ]
+
+        assert await handler._resolve_share_links(links) == {SHARE_URL: REEL_URL}
+        assert len(requests) == 1
+
+    def test_extract_links_keeps_share_url_as_original(self):
+        """Slack matches unfurls on the URL as posted, so it stays the key."""
+        handler = AsyncUnfurlHandler()
+
+        result = handler._extract_instagram_links(
+            [{"url": SHARE_URL}], {SHARE_URL: REEL_URL}
+        )
+
+        assert result == [
+            {"original_url": SHARE_URL, "canonical_url": REEL_CANONICAL_URL}
+        ]
+
+    def test_extract_links_drops_unresolved_share_url(self):
+        """A share link with no resolution cannot be scraped."""
+        handler = AsyncUnfurlHandler()
+
+        assert handler._extract_instagram_links([{"url": SHARE_URL}], {}) == []
+        assert handler._extract_instagram_links([{"url": SHARE_URL}]) == []
+
+    @pytest.mark.asyncio
+    async def test_process_event_unfurls_share_link(self):
+        """End to end: scrape the resolved post, unfurl against the share URL."""
+        handler, _ = _handler_with_transport(
+            lambda request: httpx.Response(302, headers={"location": REEL_URL})
+        )
+        event = {
+            "channel": "C12345678",
+            "message_ts": "1640995200.001",
+            "unfurl_id": "C12345678.1640995200.001.test_unfurl_id",
+            "links": [{"url": SHARE_URL, "domain": "instagram.com"}],
+        }
+        unfurl_data = {"formatted": True}
+
+        with (
+            patch.object(
+                handler, "_get_secret", AsyncMock(return_value={"bot_token": "xoxb"})
+            ),
+            patch.object(handler, "_is_url_being_processed", return_value=False),
+            patch.object(handler, "_release_url"),
+            patch.object(
+                handler,
+                "_process_single_link",
+                AsyncMock(return_value=(REEL_CANONICAL_URL, unfurl_data)),
+            ) as mock_process_link,
+            patch.object(
+                handler, "_send_unfurl_to_slack", AsyncMock(return_value=True)
+            ) as mock_send_unfurl,
+        ):
+            result = await handler.process_event(event, MagicMock())
+
+        assert result["statusCode"] == 200
+        mock_process_link.assert_called_once_with(REEL_CANONICAL_URL)
+        assert mock_send_unfurl.call_args.args[4] == {SHARE_URL: unfurl_data}

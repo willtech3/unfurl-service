@@ -6,8 +6,10 @@ from src.unfurl_processor.url_utils import (
     get_cache_key,
     get_cache_ttl,
     is_instagram_login_url,
+    is_instagram_share_url,
     is_instagram_static_asset_url,
     is_instagram_video_url,
+    is_supported_instagram_url,
     validate_instagram_url,
 )
 
@@ -270,3 +272,69 @@ class TestGetCacheTtl:
     def test_unknown_type_ttl(self):
         """Test unknown content type returns default."""
         assert get_cache_ttl("unknown") == 86400
+
+
+class TestIsInstagramShareUrl:
+    """Tests for is_instagram_share_url function."""
+
+    def test_bare_share_token(self):
+        """The app's share sheet produces /share/<token> links."""
+        assert is_instagram_share_url("https://www.instagram.com/share/BAgSp8mdRy")
+        assert is_instagram_share_url("https://www.instagram.com/share/_saRaDsk9/")
+        assert is_instagram_share_url("https://instagram.com/share/BAgSp8mdRy")
+
+    def test_typed_share_token(self):
+        """Share links may name the media type before the token."""
+        assert is_instagram_share_url("https://www.instagram.com/share/reel/BAgSp8")
+        assert is_instagram_share_url("https://www.instagram.com/share/p/BAgSp8/")
+        assert is_instagram_share_url("https://www.instagram.com/share/tv/BAgSp8")
+
+    def test_share_url_with_query_params(self):
+        """Tracking parameters do not change what the link is."""
+        assert is_instagram_share_url(
+            "https://www.instagram.com/share/BAgSp8mdRy?igsh=abc123"
+        )
+
+    def test_direct_post_urls_are_not_share_urls(self):
+        """Direct post URLs need no resolution."""
+        assert not is_instagram_share_url("https://www.instagram.com/p/ABC123/")
+        assert not is_instagram_share_url("https://www.instagram.com/reel/ABC123/")
+
+    def test_rejects_incomplete_or_unknown_share_paths(self):
+        """A share path needs a token and, if typed, a known media type."""
+        assert not is_instagram_share_url("https://www.instagram.com/share/")
+        assert not is_instagram_share_url("https://www.instagram.com/share/x/BAgSp8")
+        assert not is_instagram_share_url("https://www.instagram.com/share/p/a/b")
+
+    def test_rejects_other_hosts_and_schemes(self):
+        """Only HTTPS Instagram hosts count."""
+        assert not is_instagram_share_url("https://evil.com/share/BAgSp8mdRy")
+        assert not is_instagram_share_url("https://instagram.com.evil.com/share/BAg")
+        assert not is_instagram_share_url("http://www.instagram.com/share/BAgSp8mdRy")
+
+    def test_rejects_invalid_input(self):
+        """Non-URL input is never a share link."""
+        assert not is_instagram_share_url("")
+        assert not is_instagram_share_url("not-a-url")
+        assert not is_instagram_share_url(None)
+
+
+class TestIsSupportedInstagramUrl:
+    """Tests for is_supported_instagram_url function."""
+
+    def test_accepts_direct_and_share_urls(self):
+        """Both shapes are unfurlable."""
+        assert is_supported_instagram_url("https://www.instagram.com/p/ABC123/")
+        assert is_supported_instagram_url("https://www.instagram.com/reel/ABC123")
+        assert is_supported_instagram_url("https://www.instagram.com/share/BAgSp8mdRy")
+
+    def test_rejects_everything_else(self):
+        """Profiles, other sites and junk stay unsupported."""
+        assert not is_supported_instagram_url("https://www.instagram.com/username/")
+        assert not is_supported_instagram_url("https://www.google.com")
+        assert not is_supported_instagram_url("")
+
+    def test_share_url_is_not_a_valid_post_url(self):
+        """Share links must be resolved before validate_instagram_url passes."""
+        assert not validate_instagram_url("https://www.instagram.com/share/BAgSp8mdRy")
+        assert extract_instagram_id("https://www.instagram.com/share/BAgSp8") is None
