@@ -22,7 +22,7 @@ from opentelemetry.propagate import inject
 
 from observability import metrics as m
 from observability.logging import setup_logfire
-from unfurl_processor.url_utils import validate_instagram_url
+from unfurl_processor.url_utils import is_supported_instagram_url
 
 try:
     setup_logfire(enable_console_output=True)
@@ -34,6 +34,7 @@ metrics = None  # consolidated metrics in Logfire
 # Default AWS region to use when creating clients (helps unit tests)
 DEFAULT_AWS_REGION = os.environ.get("AWS_DEFAULT_REGION", "us-east-2")
 EXPECTED_SLACK_SIGNATURE_LENGTH = 67
+MAX_LOGGED_UNSUPPORTED_URLS = 5
 
 
 def get_sns_client() -> BaseClient:
@@ -231,20 +232,30 @@ def lambda_handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
 
             # Process link_shared events
             links = event_data.get("links", [])
-            instagram_links = [
-                {
-                    **link,
-                    "url": decoded_url,
-                }
-                for link in links
-                if isinstance(link, dict)
-                and (
-                    decoded_url := html.unescape(
-                        link.get("url", "")
-                    )  # Decode HTML entities like &amp; -> &
+            instagram_links = []
+            unsupported_urls = []
+            for link in links:
+                if not isinstance(link, dict):
+                    continue
+
+                # Decode HTML entities like &amp; -> &
+                decoded_url = html.unescape(link.get("url", ""))
+                if not decoded_url:
+                    continue
+
+                if is_supported_instagram_url(decoded_url):
+                    instagram_links.append({**link, "url": decoded_url})
+                else:
+                    unsupported_urls.append(decoded_url)
+
+            if unsupported_urls:
+                # Without this, a URL shape we do not recognise is dropped
+                # with no trace and the missing unfurl cannot be diagnosed.
+                logfire.info(
+                    "Ignoring unsupported links",
+                    link_count=len(unsupported_urls),
+                    urls=unsupported_urls[:MAX_LOGGED_UNSUPPORTED_URLS],
                 )
-                and validate_instagram_url(decoded_url)
-            ]
 
             if instagram_links:
                 # Publish to SNS for processing

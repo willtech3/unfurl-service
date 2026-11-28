@@ -5,6 +5,7 @@ from urllib.parse import urlparse
 
 CANONICAL_INSTAGRAM_HOST = "www.instagram.com"
 INSTAGRAM_MEDIA_TYPES = {"p", "reel", "tv"}
+SHARE_PATH_SEGMENT = "share"
 
 
 def _get_parsed_instagram_url(url: str):
@@ -124,6 +125,59 @@ def validate_instagram_url(url: str) -> bool:
         return False
 
     return _get_instagram_media_parts(url) is not None
+
+
+def is_instagram_share_url(url: str) -> bool:
+    """
+    Check if URL is an Instagram share link.
+
+    The Instagram app's share sheet produces opaque links that redirect to
+    the real post:
+    - https://www.instagram.com/share/BAgSp8mdRy
+    - https://www.instagram.com/share/reel/BAgSp8mdRy
+    - https://www.instagram.com/share/p/BAgSp8mdRy
+
+    The token is not the post ID, so these must be resolved to a canonical
+    /p/, /reel/ or /tv/ URL before scraping or caching.
+
+    Args:
+        url: URL to check
+
+    Returns:
+        True if URL is an HTTPS Instagram share link
+    """
+    parsed_url = _get_parsed_instagram_url(url)
+    if parsed_url is None:
+        return False
+
+    parsed, hostname = parsed_url
+    if parsed.scheme != "https" or not _is_instagram_hostname(hostname):
+        return False
+
+    path_parts = [part for part in parsed.path.split("/") if part]
+    if len(path_parts) < 2 or path_parts[0].lower() != SHARE_PATH_SEGMENT:
+        return False
+
+    if len(path_parts) == 2:
+        return True
+
+    return len(path_parts) == 3 and path_parts[1].lower() in INSTAGRAM_MEDIA_TYPES
+
+
+def is_supported_instagram_url(url: str) -> bool:
+    """
+    Check if URL is one the service can unfurl.
+
+    Accepts direct post URLs (see validate_instagram_url) and share links
+    (see is_instagram_share_url), which the processor resolves to a post URL.
+
+    Args:
+        url: URL to check
+
+    Returns:
+        True if URL is a direct post URL or a share link
+    """
+    return validate_instagram_url(url) or is_instagram_share_url(url)
 
 
 def is_instagram_login_url(url: str) -> bool:
